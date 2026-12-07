@@ -51,7 +51,16 @@ def curriculum_records(records, short_source_pairs, split_seed, stage):
     raise ValueError(f"Unknown curriculum stage: {stage}")
 
 
-def read_clip(source, num_frames, size, fps, *, require_full_clip=False, frame_range=None, proxy_type=None):
+def fit_frame(image, size, resampling, require_native_size, source):
+    if image.size == size:
+        return image.convert("RGB")
+    if require_native_size:
+        raise ValueError(f"{source}: native size {image.width}×{image.height}, expected {size[0]}×{size[1]}")
+    return ImageOps.fit(image.convert("RGB"), size, resampling)
+
+
+def read_clip(source, num_frames, size, fps, *, require_full_clip=False, frame_range=None,
+              proxy_type=None, require_native_size=False):
     start, end = frame_range if frame_range is not None else (0, num_frames)
     if not 0 <= start < end <= num_frames:
         raise ValueError(f"Invalid frame range [{start}, {end}) for {num_frames} source frames")
@@ -68,7 +77,7 @@ def read_clip(source, num_frames, size, fps, *, require_full_clip=False, frame_r
             if index >= num_frames:
                 break
             if index >= start:
-                frames.append(ImageOps.fit(frame.to_image().convert("RGB"), size, resampling))
+                frames.append(fit_frame(frame.to_image(), size, resampling, require_native_size, source))
                 stamps.append(frame.time)
             if not read_to_end and decoded == end:
                 break
@@ -79,9 +88,9 @@ def read_clip(source, num_frames, size, fps, *, require_full_clip=False, frame_r
     return frames, stamps
 
 
-def read_ref(source, size):
+def read_ref(source, size, *, require_native_size=False):
     with Image.open(source) as image:
-        return ImageOps.fit(image.convert("RGB"), size, Image.Resampling.BICUBIC)
+        return fit_frame(image, size, Image.Resampling.BICUBIC, require_native_size, source)
 
 
 def paired_entries(members):
@@ -96,7 +105,7 @@ def paired_entries(members):
 class SolarPairs(Dataset):
     def __init__(
         self, root, selected, frames, width, height, fps, *, require_full_clip=False, segments=1, prompts=None,
-        typed_proxies=False, default_proxy_type=None,
+        typed_proxies=False, default_proxy_type=None, require_native_size=False,
     ):
         self.root = Path(root)
         self.frames = frames
@@ -104,6 +113,7 @@ class SolarPairs(Dataset):
         self.size = (width, height)
         self.fps = fps
         self.require_full_clip = require_full_clip
+        self.require_native_size = require_native_size
         if default_proxy_type is not None:
             validate_proxy_type(default_proxy_type)
         self.records = []
@@ -151,12 +161,15 @@ class SolarPairs(Dataset):
             proxy, proxy_time = read_clip(
                 member("condition.mp4"), self.frames, self.size, self.fps,
                 require_full_clip=self.require_full_clip, frame_range=(start, end), proxy_type=proxy_type,
+                require_native_size=self.require_native_size,
             )
             target, target_time = read_clip(
                 member("render.mp4"), self.frames, self.size, self.fps,
                 require_full_clip=self.require_full_clip, frame_range=(start, end),
+                require_native_size=self.require_native_size,
             )
-            ref = read_ref(member("first_frame.png"), self.size) if start == 0 else target[0]
+            ref = (read_ref(member("first_frame.png"), self.size, require_native_size=self.require_native_size)
+                   if start == 0 else target[0])
         sample_id = f"{key}[{start}:{end}]" if len(self.frame_ranges) > 1 else key
         if any(t is None or u is None or abs(t-u) > 0.5/self.fps for t, u in zip(proxy_time, target_time)):
             raise ValueError(f"Video timestamps do not align for {sample_id}")

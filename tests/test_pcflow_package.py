@@ -1,5 +1,4 @@
 """Check the released batch-32 schedule and project-relative entry points."""
-import copy
 import json
 from pathlib import Path
 import unittest
@@ -13,15 +12,18 @@ ROOT = Path(__file__).resolve().parents[1]
 class PackageTests(unittest.TestCase):
     def test_both_stages_retain_original_batch32_schedule(self):
         self.assertEqual(DEFAULT_CONFIG, 'configs/train_magpie_large_pcflow_b32.json')
-        for stage, steps, lr, forward, objective in [
-                ('short', 1500, 2e-5, 4, 'latent_bridge'),
-                ('full', 1200, 1e-5, 2, 'pcflow_internal')]:
+        for stage, steps, lr, warmup, objective in [
+                ('short', 1500, 2e-5, 100, 'latent_bridge'),
+                ('full', 1200, 1e-5, 0, 'pcflow_internal')]:
             cfg = load_large_config(str(ROOT / DEFAULT_CONFIG), stage)
             self.assertEqual((cfg['micro_batch_size'], cfg['global_batch_size'],
                               cfg['gradient_accumulation_steps']), (4, 32, 1))
             self.assertEqual((cfg['max_steps'], cfg['learning_rate'],
                               cfg['loss_micro_batch_size'], cfg['objective']),
-                             (steps, lr, forward, objective))
+                             (steps, lr, 1, objective))
+            self.assertEqual(cfg.get('lr_warmup_steps', 0), warmup)
+            self.assertEqual(cfg['ema_decay'], 0.995)
+            self.assertEqual((cfg['width'], cfg['height'], cfg['require_native_size']), (1344, 768, True))
             self.assertEqual(cfg['save_every'], 100)
             self.assertEqual(cfg['pcflow_loss']['segments'], 1)
             self.assertFalse(cfg['pcflow_loss']['gradient_alignment'])
@@ -44,7 +46,7 @@ class PackageTests(unittest.TestCase):
 
     def test_full_initializes_from_its_own_short_checkpoint(self):
         cfg = load_large_config(str(ROOT / DEFAULT_CONFIG), 'full')
-        self.assertEqual(cfg['init_dit'], 'output/fastrender-large-pcflow/short/last')
+        self.assertEqual(cfg['init_dit'], 'output/fastrender-pcflow2/short/last')
         self.assertNotIn('init_lora', cfg)
 
 

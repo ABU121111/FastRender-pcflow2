@@ -4,9 +4,10 @@
   "selected_shards": "configs/magpie_all_shards.json",
   "default_proxy_type": "graybox",
   "prompt_index": "data/FastRender/magpie_prompts.jsonl",
-  "output_dir": "output/fastrender-large-pcflow",
-  "width": 576,
-  "height": 320,
+  "output_dir": "output/fastrender-pcflow2",
+  "width": 1344,
+  "height": 768,
+  "require_native_size": true,
   "frames": 161,
   "fps": 24,
   "endpoint_probability": 0.0,
@@ -16,8 +17,9 @@
   "learning_rate": 2e-05,
   "weight_decay": 0.01,
   "gradient_clip": 1.0,
+  "ema_decay": 0.995,
   "gradient_accumulation_steps": 1,
-  "data_workers": 2,
+  "data_workers": 1,
   "epochs": 8,
   "max_steps": 1200,
   "save_every": 100,
@@ -46,20 +48,21 @@
       "endpoint_probability": 0.5,
       "epochs": 1,
       "max_steps": 1500,
-      "output_dir": "output/fastrender-large-pcflow/short",
+      "output_dir": "output/fastrender-pcflow2/short",
       "learning_rate": 2e-05,
+      "lr_warmup_steps": 100,
       "pixel_loss": {
         "lambda": 0.0
       },
       "objective": "latent_bridge",
-      "loss_micro_batch_size": 4
+      "loss_micro_batch_size": 1
     },
     "full": {
       "endpoint_probability": 0.0,
-      "output_dir": "output/fastrender-large-pcflow/full",
+      "output_dir": "output/fastrender-pcflow2/full",
       "learning_rate": 1e-05,
       "objective": "pcflow_internal",
-      "loss_micro_batch_size": 2
+      "loss_micro_batch_size": 1
     }
   },
   "memory_limit_gib": 75,

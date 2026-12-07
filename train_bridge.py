@@ -19,6 +19,7 @@ from diffsynth.diffusion.training_module import DiffusionTrainingModule
 from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
 from diffsynth.utils.data import save_video
 
+from forward_precision import WanSDPAttention, configure_fp32_math, denoiser_forward, forward_autocast
 from prompt_rewrite import format_proxy_prompt, read_prompt_index, tokenize_prompt_batch
 from proxy_types import PROXY_TYPES, validate_proxy_type
 from solar_pairs import SolarPairs, curriculum_records, read_clip, read_ref, segment_ranges
@@ -88,7 +89,7 @@ class ProxyBridge(DiffusionTrainingModule):
         index = json.loads((root / "diffusion_pytorch_model.safetensors.index.json").read_text())
         shards = sorted(set(index["weight_map"].values()))
         self.pipe = WanVideoPipeline.from_pretrained(
-            torch_dtype=torch.bfloat16,
+            torch_dtype=torch.float32,
             device=device,
             model_configs=[
                 ModelConfig(path=[str(root / name) for name in shards]),
@@ -99,6 +100,9 @@ class ProxyBridge(DiffusionTrainingModule):
             redirect_common_files=False,
         )
         self.pipe.freeze_except([])
+        for block in self.pipe.dit.blocks:
+            for attention in (block.self_attn, block.cross_attn):
+                attention.attn = WanSDPAttention(attention.num_heads)
         if use_lora:
             self.pipe.dit = self.add_lora_to_model(
                 self.pipe.dit, cfg["lora_targets"], cfg["lora_rank"], upcast_dtype=torch.float32
@@ -119,7 +123,8 @@ class ProxyBridge(DiffusionTrainingModule):
                     raise ValueError(f"Cannot pad {len(frames)} real frames to {model_frames} frames")
                 frames = frames + [frames[-1]] * padding
             prepared.append(self.pipe.preprocess_video(frames, device="cpu")[0])
-        return self.pipe.vae.encode(prepared, device=self.pipe.device, tiled=False)
+        with forward_autocast(self.pipe.device):
+            return self.pipe.vae.encode(prepared, device=self.pipe.device, tiled=False).float()
 
     @torch.no_grad()
     def conditions(self, proxies, references, prompts, *, model_frames):
@@ -127,12 +132,13 @@ class ProxyBridge(DiffusionTrainingModule):
         reference = self.encode_batch(([frame] for frame in references))
         ids, mask = tokenize_prompt_batch(self.pipe.tokenizer, prompts, self.prompt_padding_floor)
         ids, mask = ids.to(self.pipe.device), mask.to(self.pipe.device)
-        context = self.pipe.text_encoder(ids, mask)
+        with forward_autocast(self.pipe.device):
+            context = self.pipe.text_encoder(ids, mask).float()
         context = context.masked_fill(~mask.bool().unsqueeze(-1), 0)
         return proxy, reference, context
 
     def endpoint(self, state, progress, reference, context, checkpoint=False):
-        inputs = fix_reference(state.to(torch.bfloat16), reference.to(torch.bfloat16))
+        inputs = fix_reference(state, reference)
         # Progress identifies the state on the proxy bridge. The model predicts velocity in Wan time.
         remaining_time = self.bridge_start_time * (1.0 - progress)
         timestep = inputs.new_tensor([1000.0 * remaining_time])
@@ -141,10 +147,17 @@ class ProxyBridge(DiffusionTrainingModule):
         return fix_reference(prediction, reference.float())
 
     def predict_velocity(self, inputs, timestep, context, checkpoint):
-        return self.pipe.model_fn(
-            dit=self.pipe.dit, latents=inputs, timestep=timestep, context=context,
-            fuse_vae_embedding_in_latents=True, use_gradient_checkpointing=checkpoint,
-        )
+        def run(latents, time, text):
+            return self.pipe.model_fn(
+                dit=self.pipe.dit, latents=latents, timestep=time, context=text,
+                fuse_vae_embedding_in_latents=True, use_gradient_checkpointing=checkpoint,
+            )
+        return denoiser_forward(run, inputs, timestep, context)
+
+    def sample_training_progress(self):
+        if self.endpoint_probability >= 1.0 or random.random() < self.endpoint_probability:
+            return 0.0
+        return random.random()
 
     def forward(self, pairs, progress=None, checkpoint=True, *, return_progress=False):
         if isinstance(pairs, dict):
@@ -162,9 +175,7 @@ class ProxyBridge(DiffusionTrainingModule):
             raise ValueError(f"Source/target/reference latent shape mismatch for {[pair['id'] for pair in pairs]}")
         # Wan shares the per-token timestep vector within a local batch.
         if progress is None:
-            progress = 0.0
-            if self.endpoint_probability < 1.0 and random.random() >= self.endpoint_probability:
-                progress = random.random()
+            progress = self.sample_training_progress()
         state = source.float()
         if progress:
             state = self.interpolate(state, target, progress)
@@ -211,7 +222,8 @@ class ProxyBridge(DiffusionTrainingModule):
         if steps == 2:
             midpoint = torch.lerp(source.float(), prediction, 0.5)
             prediction = self.endpoint(midpoint, 0.5, anchor, context)
-        video = self.pipe.vae.decode(prediction.to(torch.bfloat16), device=self.pipe.device, tiled=False)
+        with forward_autocast(self.pipe.device):
+            video = self.pipe.vae.decode(prediction, device=self.pipe.device, tiled=False).float()
         return self.pipe.vae_output_to_video(video[:, :, :len(proxy)])
 
 
@@ -225,7 +237,7 @@ def setup_data(cfg):
         cfg["dataset_dir"], cfg["selected_shards"], cfg.get("source_frames", cfg["frames"]),
         cfg["width"], cfg["height"], cfg["fps"], require_full_clip="source_frames" in cfg,
         segments=cfg.get("segments_per_video", 1), prompts=prompts, typed_proxies=cfg.get("typed_proxies", False),
-        default_proxy_type=cfg.get("default_proxy_type"),
+        default_proxy_type=cfg.get("default_proxy_type"), require_native_size=cfg.get("require_native_size", False),
     )
     if "expected_pairs" in cfg and len(data.records) != cfg["expected_pairs"]:
         raise ValueError(f"Expected {cfg['expected_pairs']} source pairs, found {len(data.records)}")
@@ -238,8 +250,9 @@ def setup_data(cfg):
 
 
 def training_loop(cfg):
+    configure_fp32_math()
     accelerator = Accelerator(
-        mixed_precision="bf16",
+        mixed_precision="no",
         gradient_accumulation_steps=cfg["gradient_accumulation_steps"],
         kwargs_handlers=[DistributedDataParallelKwargs(broadcast_buffers=False)],
     )
@@ -394,13 +407,15 @@ def main():
             raise RuntimeError("One-step loss must be finite and connected to the LoRA graph")
         print(f"PREFLIGHT OK pairs={len(dataset)} sample={sample['id']} loss={loss.item():.6f} optimizer_steps=0", flush=True)
     else:
+        configure_fp32_math()
         size = (cfg["width"], cfg["height"])
+        native = cfg.get("require_native_size", False)
         proxy_type = args.proxy_type or cfg.get("default_proxy_type")
         proxy, _ = read_clip(
             args.proxy, cfg.get("source_frames", cfg["frames"]), size, cfg["fps"],
-            require_full_clip="source_frames" in cfg, proxy_type=proxy_type,
+            require_full_clip="source_frames" in cfg, proxy_type=proxy_type, require_native_size=native,
         )
-        reference = read_ref(args.reference, size)
+        reference = read_ref(args.reference, size, require_native_size=native)
         model = ProxyBridge(cfg, "cuda").eval()
         model.restore_lora(args.lora)
         frames = model.render(proxy, reference, args.prompt, args.steps, proxy_type=proxy_type)

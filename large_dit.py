@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from uuid import uuid4
 
 import torch
 import torch.distributed as dist
@@ -11,9 +12,11 @@ from torch.utils.checkpoint import checkpoint
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
+from forward_precision import denoiser_forward
 from perceptual_decode import decode_for_loss
 from perceptual_loss import DEFAULT_CACHE, RGBPerceptualLoss, select_frames, validate_pixel_config
 from train_bridge import ProxyBridge
+from training_recovery import training_state_path
 
 GIB = 1024 ** 3
 
@@ -53,9 +56,9 @@ class LargeBridge(ProxyBridge):
         self.denoiser = WanDenoiser(dit, self.pipe.model_fn)
         if mesh is not None:
             dit.requires_grad_(True)
-            if any(p.dtype != torch.bfloat16 for p in dit.parameters()):
-                raise TypeError("Expected the Wan DiT parameters to load in BF16")
-            policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16)
+            if any(p.dtype != torch.float32 for p in dit.parameters()):
+                raise TypeError("Expected FP32 Wan DiT parameters for sharding and backward")
+            policy = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
             for index, block in enumerate(dit.blocks):
                 block = checkpoint_wrapper(block)
                 dit.blocks[index] = fully_shard(block, mesh=mesh, mp_policy=policy, reshard_after_forward=True)
@@ -65,7 +68,7 @@ class LargeBridge(ProxyBridge):
         # Wan's causal decoder needs all preceding latent tokens.
         required_tokens = 1 + (indices[-1].item() + 3) // 4
         rgb = decode_for_loss(
-            self.pipe.vae, latent[:, :, :required_tokens].to(torch.bfloat16), self.pipe.device,
+            self.pipe.vae, latent[:, :, :required_tokens], self.pipe.device,
             checkpoint_decoder=self.checkpoint_decoder,
         )
         rgb = rgb.index_select(2, indices)
@@ -104,7 +107,7 @@ class LargeBridge(ProxyBridge):
         return latent + weighted
 
     def predict_velocity(self, inputs, timestep, context, checkpoint):
-        return self.denoiser(inputs, timestep, context)
+        return denoiser_forward(self.denoiser, inputs, timestep, context)
 
 
 def configure_memory_budget(device, limit_gib):
@@ -137,16 +140,25 @@ def check_memory_budget(device, limit_gib):
     }
 
 
-def save_dit(model, path):
+def save_dit(model, path, *, optimizer=None, training_state=None):
     path = Path(path)
-    staging = path.with_name(f".{path.name}.incomplete")
-    if dist.get_rank() == 0:
+    rank = dist.get_rank()
+    name = [f".{path.name}-{uuid4().hex}.incomplete" if rank == 0 else None]
+    dist.broadcast_object_list(name, src=0)
+    staging = path.with_name(name[0])
+    if rank == 0:
         if path.exists() or path.is_symlink():
             raise FileExistsError(path)
         staging.mkdir()
     dist.barrier()
     dcp.save({"dit": model.denoiser.dit.state_dict()}, checkpoint_id=staging)
-    if dist.get_rank() == 0:
+    if training_state is not None:
+        torch.save(training_state, training_state_path(staging, rank))
+    if optimizer is not None and optimizer.ema_decay is not None:
+        with optimizer.ema_parameters():
+            dcp.save({"dit": model.denoiser.dit.state_dict()}, checkpoint_id=staging / "ema")
+    dist.barrier()
+    if rank == 0:
         os.rename(staging, path)
     dist.barrier()
 

@@ -1,8 +1,7 @@
 """Bound decoder graphs while keeping the optimizer's global batch unchanged."""
 
-import math
-
 import torch
+import torch.distributed as dist
 
 
 def backward_training_batch(model, pairs, accelerator, *, loss_micro_batch_size):
@@ -19,14 +18,17 @@ def backward_training_batch(model, pairs, accelerator, *, loss_micro_batch_size)
     for start in range(0, len(pairs), loss_micro_batch_size):
         part = pairs[start:start + loss_micro_batch_size]
         fraction = len(part) / len(pairs)
-        with accelerator.autocast():
-            # Keep the SAME sampled progress for every split of this local
-            # batch; splitting changes memory use, not the training objective.
-            if sampler is None:
-                loss, progress = model(part, return_progress=True)
-            else:
-                loss, progress = model(part, progress=shared_progress, return_progress=True)
-        if not torch.isfinite(loss.detach()):
+        # The model limits BF16 to forward operators. Loss and the weighted
+        # backward use FP32 and all splits share the same progress.
+        if sampler is None:
+            loss, progress = model(part, return_progress=True)
+        else:
+            loss, progress = model(part, progress=shared_progress, return_progress=True)
+        invalid = (~torch.isfinite(loss.detach())).to(torch.int32)
+        if dist.is_initialized():
+            # Make this decision on every rank before any FSDP backward collective.
+            dist.all_reduce(invalid, op=dist.ReduceOp.MAX)
+        if invalid.item():
             raise RuntimeError("Non-finite training loss before backward")
         accelerator.backward(loss * fraction)
         records.append((loss.detach(), progress, len(part), sum(len(pair["target"]) for pair in part)))

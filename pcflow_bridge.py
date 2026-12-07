@@ -6,6 +6,7 @@ import random
 
 import torch
 
+from forward_precision import forward_autocast
 from large_dit import LargeBridge
 from pcflow_decoder import internal_decoder_loss
 from pcflow_losses import (
@@ -33,7 +34,7 @@ class PCFlowBridge(LargeBridge):
         return random.random() * (1 - self.loss_options.get("delta_progress", 0.05))
 
     def progress_velocity(self, state, progress, reference, context, use_checkpoint):
-        inputs = fixed_anchor(state, reference).to(torch.bfloat16)
+        inputs = fixed_anchor(state, reference)
         native_time = self.bridge_start_time * (1 - progress)
         native_velocity = self.predict_velocity(inputs, inputs.new_tensor([1000 * native_time]), context, use_checkpoint)
         # Wan predicts velocity in REVERSED diffusion time; PCFlow predicts dz/dp.
@@ -84,7 +85,7 @@ class PCFlowBridge(LargeBridge):
                 start, end = choose_feature_window(student.shape[2], opts.get("feature_window_latents", 5),
                                                    generator=self.feature_generator)
                 total, levels, coverage = internal_decoder_loss(
-                    self.pipe.vae, student[index:index+1].to(torch.bfloat16), teacher[index:index+1].to(torch.bfloat16),
+                    self.pipe.vae, student[index:index+1], teacher[index:index+1],
                     count, start=start, end=end,
                     layer_weights=opts.get("feature_weights", DEFAULT_FEATURE_WEIGHTS),
                     checkpoint_chunks=checkpoint,
@@ -122,5 +123,6 @@ class PCFlowBridge(LargeBridge):
         for index in range(steps):
             velocity = self.progress_velocity(state, index / steps, anchor, context, False)
             state = fixed_anchor(state + velocity / steps, anchor)
-        rgb = self.pipe.vae.decode(state.to(torch.bfloat16), device=self.pipe.device, tiled=False)
+        with forward_autocast(self.pipe.device):
+            rgb = self.pipe.vae.decode(state, device=self.pipe.device, tiled=False).float()
         return self.pipe.vae_output_to_video(rgb[:, :, :len(proxy)])

@@ -139,7 +139,7 @@ class PCFlowLossTests(unittest.TestCase):
             if stage == "short":
                 self.assertEqual(merged["objective"], "latent_bridge")
                 self.assertEqual(merged["endpoint_probability"], .5)
-                self.assertEqual(merged["loss_micro_batch_size"], 4)
+                self.assertEqual(merged["loss_micro_batch_size"], 1)
             else:
                 self.assertEqual(merged["objective"], "pcflow_internal")
                 self.assertEqual(merged["endpoint_probability"], 0)
