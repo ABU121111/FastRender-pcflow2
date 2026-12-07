@@ -1,0 +1,23 @@
+{
+  "paper": "https://arxiv.org/abs/2608.10544v1",
+  "official_repository": "https://github.com/aiimaginglab/PCFlow",
+  "official_commit": "2028210a4252a088891744e35a6e47778c1d7266",
+  "variant": "Original Large phase 1; K=1 PCFlow LCFM plus Internal LCPL phase 2",
+  "schedule": {
+    "global_batch_size": 32,
+    "per_gpu_batch_size": 4,
+    "gradient_accumulation_steps": 1,
+    "short": {"steps": 1500, "learning_rate": 0.00002, "loss_forward_batch": 4},
+    "full": {"steps": 1200, "learning_rate": 0.00001, "loss_forward_batch": 2}
+  },
+  "adaptations": [
+    "Wan video VAE decoder features instead of the image paper's autoencoder",
+    "Original first-stage latent endpoint objective",
+    "Outer one-minus-progress weighting",
+    "K=1 and one-step inference",
+    "Causal video prefix and at-most-five-latent feature window",
+    "No gradient alignment"
+  ],
+  "third_party_license": "third_party/PCFlow/LICENSE",
+  "third_party_scope": "Reference source excerpts; only loss.py is imported by CPU formula tests"
+}
