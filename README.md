@@ -30,7 +30,7 @@
 
 ## 数据与环境
 
-在 Linux x86-64 上准备 Python 3.12（含 venv）、Git 和支持 CUDA 12.8 的 NVIDIA 驱动。在项目根目录运行：
+在 Linux x86-64 上准备 Git 和支持 CUDA 12.8 的 NVIDIA 驱动。安装脚本优先使用已有的 Python 3.12（需要 venv），缺少时可用 Conda 从清华 conda-forge 镜像创建项目内的环境。在项目根目录运行：
 
 ```bash
 bash scripts/setup_pcflow2.sh
@@ -39,7 +39,7 @@ bash scripts/train_pcflow_curriculum.sh
 
 第一条命令创建项目本地 `.venv`、安装依赖、下载 Wan2.2-TI2V-5B 权重及 Magpie 分片和 held-out 验证素材，并生成 prompt 索引。第二条命令依次运行 Phase 1 和 Phase 2，第一阶段成功后自动进入第二阶段。第二阶段默认使用 8 张 GPU，每卡 78 GiB 设备预算。只核查本地资产时可运行 `bash scripts/setup_pcflow2.sh --check`。
 
-默认使用清华 PyPI 镜像、南京大学 PyTorch CUDA 12.8 镜像、ModelScope 官方 Wan 权重和 HF-Mirror 的固定 Magpie revision。DiffSynth 优先从 GitCode 安装固定提交，镜像不可用时使用上游代码地址。可通过 `PYTHON_BIN`、`PIP_INDEX_URL`、`TORCH_INDEX_URL`、`DIFFSYNTH_GIT_URL` 和 `HF_ENDPOINT` 覆盖下载或解释器设置。HF-Mirror 文件下载可能由上游 CDN 实际传输。数据量较大，重复运行会复用已下载的文件。
+默认使用清华 PyPI 镜像、南京大学 PyTorch CUDA 12.8 镜像、ModelScope 官方 Wan 权重和 HF-Mirror 的固定 Magpie revision。DiffSynth 优先从 GitCode 安装固定提交，镜像不可用时使用上游代码地址。可通过 `PYTHON_BIN`、`PIP_INDEX_URL`、`TORCH_INDEX_URL`、`DIFFSYNTH_GIT_URL` 、`PCFLOW2_CONDA_CHANNEL` 和 `HF_ENDPOINT` 覆盖下载或解释器设置。HF-Mirror 文件下载可能由上游 CDN 实际传输。数据量较大，重复运行会复用已下载的文件。
 
 ### 模型和数据目录
 
