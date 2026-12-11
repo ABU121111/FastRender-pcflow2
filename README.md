@@ -30,7 +30,7 @@
 
 ## 数据与环境
 
-在 Linux x86-64 上准备 Git 和支持 CUDA 12.8 的 NVIDIA 驱动。安装脚本优先使用已有的 Python 3.12（需要 venv），缺少时可用 Conda 从清华 conda-forge 镜像创建项目内的环境。在项目根目录运行：
+在 Linux x86-64 上准备 Git 和支持 CUDA 12.8 的 NVIDIA 驱动。安装脚本优先使用已有的 Python 3.12（需要 venv），缺少时用 Conda 创建项目内的环境。Conda 依次尝试南京大学镜像、中科大镜像和 conda-forge 官方源。可设置 `PCFLOW2_CONDA_CHANNEL` 单独指定一个源。在项目根目录运行：
 
 ```bash
 bash scripts/setup_pcflow2.sh
