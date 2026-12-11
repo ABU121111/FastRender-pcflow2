@@ -23,6 +23,7 @@
   "epochs": 8,
   "max_steps": 1200,
   "save_every": 100,
+  "compute_precision": "bf16",
   "validation": {
     "data_dir": "data/FastRender/validation",
     "cases": [
@@ -58,6 +59,7 @@
       "loss_micro_batch_size": 1
     },
     "full": {
+      "save_every": 50,
       "endpoint_probability": 0.0,
       "output_dir": "output/fastrender-pcflow2/full",
       "learning_rate": 1e-05,

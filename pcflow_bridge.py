@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import random
+from contextlib import contextmanager
 
 import torch
 
@@ -14,17 +15,70 @@ from pcflow_losses import (
     path_state, fixed_anchor, consistency_endpoints, masked_latent_mse, choose_feature_window,
 )
 from prompt_rewrite import format_proxy_prompt
+from train_bridge import tokenize_prompt_batch
 
 
 class PCFlowBridge(LargeBridge):
     def __init__(self, cfg, device, *, mesh=None):
         self.loss_options = dict(validate_pcflow_config(cfg))
         super().__init__(dict(cfg, pixel_loss={"lambda": 0.0}), device, mesh=mesh)
+        if self.compute_precision == 'bf16':
+            self.pipe.vae.to(dtype=torch.bfloat16)
         self.loss_components_progress_weighted = True
         self.feature_generator = torch.Generator().manual_seed(torch.initial_seed())
         self.inference_steps = cfg.get("inference_steps", self.loss_options.get("segments", 3))
         self.probe_progress = None
         self.probe_index = 0
+        self._step_text_contexts = None
+        # Frozen encoder retains its FP32 weights on CPU between uses.
+        self.pipe.text_encoder.to("cpu")
+
+    @contextmanager
+    def conditioning_session(self, pairs, *, loss_micro_batch_size):
+        """Encode the same per-microbatch prompts, transferring weights once."""
+        if self._step_text_contexts is not None:
+            raise RuntimeError("Nested training conditioning sessions are invalid")
+        if self.pipe.text_encoder.training:
+            raise RuntimeError("Text conditioning must use the frozen eval encoder")
+        contexts = {}
+        self.pipe.text_encoder.to(self.pipe.device)
+        try:
+            with torch.no_grad():
+                for offset in range(0, len(pairs), loss_micro_batch_size):
+                    part = pairs[offset:offset + loss_micro_batch_size]
+                    prompts = tuple(format_proxy_prompt(p["prompt"], p.get("proxy_type")) for p in part)
+                    ids, mask = tokenize_prompt_batch(
+                        self.pipe.tokenizer, prompts, self.prompt_padding_floor,
+                    )
+                    ids, mask = ids.to(self.pipe.device), mask.to(self.pipe.device)
+                    with forward_autocast(self.pipe.device):
+                        context = self.pipe.text_encoder(ids, mask).float()
+                    contexts[prompts] = context.masked_fill(~mask.bool().unsqueeze(-1), 0)
+        finally:
+            self.pipe.text_encoder.to("cpu")
+        self._step_text_contexts = contexts
+        try:
+            yield
+        finally:
+            self._step_text_contexts = None
+            contexts.clear()
+
+    @torch.no_grad()
+    def conditions(self, proxies, references, prompts, *, model_frames):
+        if self._step_text_contexts is not None:
+            key = tuple(prompts)
+            if key not in self._step_text_contexts:
+                raise RuntimeError("Prepared text conditioning does not match the microbatch")
+            proxy = self.encode_batch(proxies, model_frames=model_frames)
+            reference = self.encode_batch(([frame] for frame in references))
+            return proxy, reference, self._step_text_contexts[key]
+        self.pipe.text_encoder.to(self.pipe.device)
+        try:
+            return super().conditions(
+                proxies, references, prompts, model_frames=model_frames,
+            )
+        finally:
+            self.pipe.text_encoder.to("cpu")
 
     def sample_training_progress(self):
         if self.probe_progress:
@@ -41,6 +95,16 @@ class PCFlowBridge(LargeBridge):
         velocity = -self.bridge_start_time * native_velocity.float()
         return torch.cat((torch.zeros_like(velocity[:, :, :1]), velocity[:, :, 1:]), dim=2)
 
+    @torch.no_grad()
+    def encode_training_pair(self, pair):
+        source, reference, context = self.conditions(
+            [pair['proxy']], [pair['reference']],
+            [format_proxy_prompt(pair['prompt'], pair.get('proxy_type'))],
+            model_frames=self.model_frames,
+        )
+        target = self.encode_batch([pair['target']], model_frames=self.model_frames).float()
+        return source, reference, context, target
+
     def forward(self, pairs, progress=None, checkpoint=True, *, return_progress=False):
         if isinstance(pairs, dict):
             pairs = (pairs,)
@@ -51,12 +115,17 @@ class PCFlowBridge(LargeBridge):
         dt = opts.get("delta_progress", 0.05)
         if not math.isfinite(progress) or not 0 <= progress <= 1 - dt:
             raise ValueError("progress must be in [0, 1-delta_progress]")
-        source, reference, context = self.conditions(
-            [pair["proxy"] for pair in pairs], [pair["reference"] for pair in pairs],
-            [format_proxy_prompt(pair["prompt"], pair.get("proxy_type")) for pair in pairs],
-            model_frames=self.model_frames,
-        )
-        target = self.encode_batch((pair["target"] for pair in pairs), model_frames=self.model_frames).float()
+        if '_pcflow_encoded' in pairs[0]:
+            if len(pairs) != 1:
+                raise ValueError('Scheduled PCFlow forwards must contain one video')
+            source, reference, context, target = pairs[0]['_pcflow_encoded']
+        else:
+            source, reference, context = self.conditions(
+                [pair["proxy"] for pair in pairs], [pair["reference"] for pair in pairs],
+                [format_proxy_prompt(pair["prompt"], pair.get("proxy_type")) for pair in pairs],
+                model_frames=self.model_frames,
+            )
+            target = self.encode_batch((pair["target"] for pair in pairs), model_frames=self.model_frames).float()
         if source.shape != target.shape or reference.shape != target[:, :, :1].shape:
             raise ValueError("Source/target/reference latent shape mismatch")
         source = source.float()
@@ -82,8 +151,13 @@ class PCFlowBridge(LargeBridge):
         frame_coverage = 0
         if lam > 0:
             for index, count in enumerate(counts):
-                start, end = choose_feature_window(student.shape[2], opts.get("feature_window_latents", 5),
-                                                   generator=self.feature_generator)
+                if '_pcflow_window' in pairs[index]:
+                    start, end = pairs[index]['_pcflow_window']
+                    if not 0 <= start < end <= student.shape[2]:
+                        raise ValueError('Invalid scheduled feature window')
+                else:
+                    start, end = choose_feature_window(student.shape[2], opts.get("feature_window_latents", 5),
+                                                       generator=self.feature_generator)
                 total, levels, coverage = internal_decoder_loss(
                     self.pipe.vae, student[index:index+1], teacher[index:index+1],
                     count, start=start, end=end,

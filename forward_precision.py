@@ -16,7 +16,14 @@ def configure_fp32_math():
     torch.backends.cudnn.allow_tf32 = False
 
 
-def denoiser_forward(run, inputs, timestep, context):
+def denoiser_forward(run, inputs, timestep, context, *, precision='fp32_replay'):
+    if precision == 'bf16':
+        # Ordinary BF16 training: block checkpoints replay under the same
+        # autocast context; no extra whole-network FP32 forward is needed.
+        with forward_autocast(inputs.device):
+            return run(inputs, timestep, context).float()
+    if precision != 'fp32_replay':
+        raise ValueError(f'Unknown DiT compute precision: {precision}')
     device_type = inputs.device.type
 
     def compute(x, time, text):

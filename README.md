@@ -22,22 +22,24 @@
 
 ## 显存与参数更新
 
-BF16 用于 DiT、冻结文本编码器和无梯度 VAE 的前向。DiT 参数、FSDP 通信、反向、梯度、损失、AdamW 和 EMA 使用 FP32。DiT 反向以原输入和 FP32 权重重算，使用 BF16 前向结果计算损失。TF32 关闭。Internal LCPL 的可微 VAE decoder 全程使用 FP32。
+默认两阶段使用 BF16 执行 DiT 前向及 block checkpoint 重算。主参数、FSDP 梯度归约、损失统计、AdamW 和 EMA 使用 FP32，TF32 关闭。第二阶段的冻结 VAE 使用 BF16 计算，并把 LCPL 解码器因果缓存移到 CPU。
 
-每个 DiT block 使用 activation checkpointing。原始分辨率下每卡逐条反向，4 条样本共享该卡本次更新的训练 progress。各条损失按样本数加权，仍每卡 4 条更新一次。CUDA DiT attention 使用融合 SDPA，FP32 路径需要 PyTorch memory-efficient SDPA。Internal LCPL 在最多 5 个连续 latent 时间位置上取特征，前缀用于建立因果缓存。全局梯度裁剪阈值为 1.0。
+每个 DiT block 使用 activation checkpointing。原始分辨率下每卡逐条反向，4 条样本共享该卡本次更新的训练 progress。各条损失按样本数加权，仍每卡 4 条更新一次。CUDA DiT attention 使用支持 BF16 的融合 SDPA。Internal LCPL 在最多 5 个连续 latent 时间位置上取特征，前缀用于建立因果缓存。全局梯度裁剪阈值为 1.0。
 
-配置的显存检查上限为每卡 75 GiB。全分辨率和 FP32 反向会增加显存与耗时，两阶段均需在实际八卡环境预检。按 50 亿参数估算，一份完整 checkpoint 约 93 GiB，保留两个阶段并同时写入下一份 checkpoint 时预留约 280 GiB。
+启动脚本为第二阶段设置每卡 78 GiB 显存检查上限（PyTorch 分配器 73.5 GiB），开启可扩展内存段、CPU 优化器状态卸载和 latent 调度。两阶段均需在实际八卡环境预检。按 50 亿参数估算，一份完整 checkpoint 约 93 GiB，保留两个阶段并同时写入下一份 checkpoint 时预留约 280 GiB。
 
 ## 数据与环境
 
-建议使用 Linux、Python 3.12 和匹配的 NVIDIA 驱动。先为目标 CUDA 环境安装 `requirements.txt` 指定版本的 PyTorch 与 torchvision，再安装其余依赖：
+在 Linux x86-64 上准备 Python 3.12（含 venv）、Git 和支持 CUDA 12.8 的 NVIDIA 驱动。在项目根目录运行：
 
 ```bash
-cd fastrender-pcflow2
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+bash scripts/setup_pcflow2.sh
+bash scripts/train_pcflow_curriculum.sh
 ```
+
+第一条命令创建项目本地 `.venv`、安装依赖、下载 Wan2.2-TI2V-5B 权重及 Magpie 分片和 held-out 验证素材，并生成 prompt 索引。第二条命令依次运行 Phase 1 和 Phase 2，第一阶段成功后自动进入第二阶段。第二阶段默认使用 8 张 GPU，每卡 78 GiB 设备预算。只核查本地资产时可运行 `bash scripts/setup_pcflow2.sh --check`。
+
+默认使用清华 PyPI 镜像、南京大学 PyTorch CUDA 12.8 镜像、ModelScope 官方 Wan 权重和 HF-Mirror 的固定 Magpie revision。DiffSynth 优先从 GitCode 安装固定提交，镜像不可用时使用上游代码地址。可通过 `PYTHON_BIN`、`PIP_INDEX_URL`、`TORCH_INDEX_URL`、`DIFFSYNTH_GIT_URL` 和 `HF_ENDPOINT` 覆盖下载或解释器设置。HF-Mirror 文件下载可能由上游 CDN 实际传输。数据量较大，重复运行会复用已下载的文件。
 
 ### 模型和数据目录
 
@@ -47,11 +49,11 @@ python -m pip install -r requirements.txt
 fastrender_large_pcflow_bs32/
 ├── configs/train_magpie_large_pcflow_b32.json
 ├── configs/magpie_all_shards.json
-├── models/Wan2.2-TI2V-5B/        # 自行准备原始模型 snapshot
+├── models/Wan2.2-TI2V-5B/        # setup 脚本下载原始模型 snapshot
 └── data/FastRender/
-    ├── train/magpie/             # 自行准备 Magpie tar 分片
+    ├── train/magpie/             # setup 脚本下载 Magpie tar 分片
     ├── magpie_prompts.jsonl      # 运行 prompt_rewrite.py 生成
-    └── validation/              # 可选验证媒体，包内不提供
+    └── validation/              # setup 脚本准备验证媒体
 ```
 
 模型目录需要 DiT 的 safetensors index 与分片、`Wan2.2_VAE.pth`、`models_t5_umt5-xxl-enc-bf16.pth` 和 `google/umt5-xxl/` tokenizer。tar 样本包含同名前缀的 `condition.mp4`、`render.mp4`、`first_frame.png` 与 JSON 元数据。默认配置检查 30,597 条原始视频，并按 seed=42 稳定划分两个阶段。
@@ -68,7 +70,7 @@ python prompt_rewrite.py --config configs/train_magpie_large_pcflow_b32.json
 
 ### 准备验证媒体
 
-`validation.py` 是验证逻辑源码，保留在包内；历史生成视频和媒体文件不在包中。需要默认 Magpie 验证集时可显式下载：
+`validation.py` 是验证逻辑源码，保留在包内；历史生成视频和媒体文件不在包中。一键准备脚本会生成原生分辨率验证参考帧，并保留已有文件。按旧流程手动准备发布版素材也可使用：
 
 ```bash
 python validation.py --config configs/train_magpie_large_pcflow_b32.json
@@ -107,9 +109,9 @@ bash scripts/train_pcflow_curriculum.sh train
 
 预检不写 checkpoint 或验证视频。第二阶段预检存在 `short/last` 时会载入它；若尚未训练第一阶段，只能检查基础模型上的执行路径，不能替代阶段衔接验证。
 
-默认输出为 `output/fastrender-pcflow2/{short,full}/`。每 100 次更新保存实况 DiT、EMA DiT 和各 rank 的训练状态，然后用 EMA 权重验证。第二阶段从第一阶段的实况 DiT 初始化，建立本阶段的 AdamW 和 EMA。第一阶段最终 checkpoint 和历史验证视频会保留。
+默认输出为 `output/fastrender-pcflow2/{short,full}/`。第一阶段每 100 步、第二阶段每 50 步保存实况 DiT、EMA DiT 和各 rank 的训练状态，然后用 EMA 权重验证。写入完成后原子更新该阶段的 `last`，再删除上一份 checkpoint。第二阶段从第一阶段的实况 DiT 初始化，建立本阶段的 AdamW 和 EMA。第一阶段最终 checkpoint 会保留。验证视频按阶段和步数分目录，已完成的验证目录会直接复用，历史视频不随 checkpoint 轮换而删除。
 
-中断后可在对应阶段的 `train` 命令后追加 `--resume`。同配置和卡数下可恢复 AdamW、EMA、随机状态和预热步数。若从旧版仅有 DiT 的 checkpoint 继续，日志会标明优化器和随机状态重新初始化。
+中断后运行 `bash scripts/train_pcflow_curriculum.sh resume short` 或 `bash scripts/train_pcflow_curriculum.sh resume full`。恢复时从各 rank 的批次索引跳过已完成的批次。同配置和卡数下可恢复 AdamW、EMA、随机状态和预热步数。若从旧版仅有 DiT 的 checkpoint 继续，日志会标明优化器和随机状态重新初始化。
 
 可选的单卡 decoder 特征一致性与反向检查需要自己准备模型和至少 17 帧、24 FPS 的视频：
 
@@ -134,7 +136,7 @@ python train_large.py --config configs/train_magpie_large_pcflow_b32.json render
 - `train_large.py`、`large_dit.py`：完整 DiT 的 FSDP2 训练与 checkpoint。
 - `curriculum_bridge.py`：第一阶段原版 Large、第二阶段 PCFlow 的分派。
 - `pcflow_bridge.py`、`pcflow_losses.py`、`pcflow_decoder.py`：PCFlow 目标与 Internal LCPL。
-- `forward_precision.py` 管理 BF16 前向和 FP32 重算。`fp32_adamw.py` 和 `training_microbatch.py` 管理参数更新与前向分组。
+- `forward_precision.py` 管理 BF16 前向和重算。`fp32_adamw.py` 和 `training_microbatch.py` 管理参数更新与前向分组。
 - `solar_pairs.py`、`prompt_rewrite.py`、`validation.py`：数据、文本与可选验证。
 
 训练目标参考 [PCFlow 论文](https://arxiv.org/abs/2608.10544v1) 与 [官方实现](https://github.com/aiimaginglab/PCFlow)，参考 commit 为 `2028210a4252a088891744e35a6e47778c1d7266`。本项目将其损失适配到 Wan 视频模型，并保留原版 Large 的第一阶段、外层 `(1-p)` 权重和 K=1 设置，不是论文图像训练流程的完整复现。

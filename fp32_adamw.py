@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import math
+import os
 
 import torch
 import torch.distributed as dist
@@ -18,6 +19,7 @@ class FP32AdamW(torch.optim.Optimizer):
         super().__init__(params, dict(lr=lr, weight_decay=weight_decay, betas=betas, eps=eps))
         self.chunk_size = chunk_size
         self.ema_decay = ema_decay
+        self.offload_states = os.environ.get('FASTRENDER_OPTIMIZER_CPU_STATES') == '1'
 
     def rank_state_dict(self):
         return [self.state.get(param, {}) for group in self.param_groups for param in group["params"]]
@@ -37,7 +39,7 @@ class FP32AdamW(torch.optim.Optimizer):
                 tensor = state[name]
                 if tensor.shape != shard.shape or tensor.dtype != torch.float32:
                     raise ValueError(f"Checkpoint AdamW shard is not matching FP32: {name}")
-                restored[name] = tensor.to(shard.device)
+                restored[name] = tensor.to('cpu' if self.offload_states else shard.device)
             self.state[param] = restored
 
     @contextmanager
@@ -73,6 +75,13 @@ class FP32AdamW(torch.optim.Optimizer):
                     state["step"] = 0
                     state["exp_avg"] = torch.zeros_like(weights)
                     state["exp_avg_sq"] = torch.zeros_like(weights)
+                else:
+                    # These shards are used only for an optimizer update.
+                    # Bring back one parameter's state at a time, retaining
+                    # the same FP32 operators and update order on the GPU.
+                    for name in ('exp_avg', 'exp_avg_sq', 'ema'):
+                        if name in state:
+                            state[name] = state[name].to(weights.device)
                 state["step"] += 1
                 step = state["step"]
                 step_size = group["lr"] / (1.0 - beta1 ** step)
@@ -90,6 +99,9 @@ class FP32AdamW(torch.optim.Optimizer):
                     state["ema"].lerp_(weights, 1.0 - self.ema_decay)
                 else:
                     state["ema"] = weights.clone()
+                if self.offload_states:
+                    for name in ('exp_avg', 'exp_avg_sq', 'ema'):
+                        state[name] = state[name].to('cpu')
 
 
 @torch.no_grad()

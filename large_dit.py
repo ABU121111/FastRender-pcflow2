@@ -38,6 +38,9 @@ class WanDenoiser(nn.Module):
 
 class LargeBridge(ProxyBridge):
     def __init__(self, cfg, device, *, mesh=None):
+        self.compute_precision = cfg.get('compute_precision', 'fp32_replay')
+        if self.compute_precision not in ('bf16', 'fp32_replay'):
+            raise ValueError(f'Unknown compute precision: {self.compute_precision}')
         pixel = cfg.get("pixel_loss")
         self.pixel_weight = validate_pixel_config(pixel) if pixel is not None else 0.0
         super().__init__(cfg, device, use_lora=False)
@@ -58,7 +61,10 @@ class LargeBridge(ProxyBridge):
             dit.requires_grad_(True)
             if any(p.dtype != torch.float32 for p in dit.parameters()):
                 raise TypeError("Expected FP32 Wan DiT parameters for sharding and backward")
-            policy = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
+            policy = MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16 if self.compute_precision == 'bf16' else torch.float32,
+                reduce_dtype=torch.float32,
+            )
             for index, block in enumerate(dit.blocks):
                 block = checkpoint_wrapper(block)
                 dit.blocks[index] = fully_shard(block, mesh=mesh, mp_policy=policy, reshard_after_forward=True)
@@ -107,18 +113,42 @@ class LargeBridge(ProxyBridge):
         return latent + weighted
 
     def predict_velocity(self, inputs, timestep, context, checkpoint):
-        return denoiser_forward(self.denoiser, inputs, timestep, context)
+        return denoiser_forward(self.denoiser, inputs, timestep, context, precision=self.compute_precision)
+
+
+def memory_budgets(device, limit_gib):
+    total = torch.cuda.get_device_properties(device).total_memory / GIB
+    limit_gib = float(os.environ.get('FASTRENDER_DEVICE_MEMORY_GIB', limit_gib))
+    reserve_gib = float(os.environ.get('FASTRENDER_CUDA_RESERVE_GIB', 3))
+    if not 0 < reserve_gib < limit_gib <= total:
+        raise ValueError(f"Invalid memory budget {limit_gib} GiB for a {total:.2f} GiB GPU")
+    return limit_gib, limit_gib - reserve_gib, total
 
 
 def configure_memory_budget(device, limit_gib):
-    total = torch.cuda.get_device_properties(device).total_memory / GIB
-    # NCCL, CUDA contexts and other non-PyTorch allocations need separate room.
-    if not 3 < limit_gib <= total:
-        raise ValueError(f"Invalid memory budget {limit_gib} GiB for a {total:.2f} GiB GPU")
-    torch.cuda.set_per_process_memory_fraction((limit_gib - 3) / total, device)
+    numa_nodes = os.environ.get('FASTRENDER_GPU_NUMA_NODES')
+    if numa_nodes and hasattr(os, 'sched_setaffinity'):
+        local_rank = int(os.environ.get('LOCAL_RANK', device.index or 0))
+        node = int(numa_nodes.split(',')[local_rank])
+        cpu_text = Path(f'/sys/devices/system/node/node{node}/cpulist').read_text().strip()
+        node_cpus = set()
+        for span in cpu_text.split(','):
+            bounds = list(map(int, span.split('-')))
+            node_cpus.update(range(bounds[0], bounds[-1] + 1))
+        selected = node_cpus & os.sched_getaffinity(0)
+        if not selected:
+            raise ValueError(f'No allowed CPU cores on GPU-local NUMA node {node}')
+        os.sched_setaffinity(0, selected)
+        print(f'GPU {local_rank} CPU affinity: NUMA node {node}, {len(selected)} cores', flush=True)
+    # Leave explicit room for NCCL, CUDA contexts and allocations outside
+    # PyTorch; the launcher's override changes storage limits only.
+    device_gib, allocator_gib, total = memory_budgets(device, limit_gib)
+    torch.cuda.set_per_process_memory_fraction(allocator_gib / total, device)
+    print(f'CUDA memory budgets: device={device_gib:.2f} GiB, allocator={allocator_gib:.2f} GiB', flush=True)
 
 
 def check_memory_budget(device, limit_gib):
+    limit_gib, allocator_gib, _ = memory_budgets(device, limit_gib)
     free, total = torch.cuda.mem_get_info(device)
     reserved = torch.cuda.memory_reserved(device)
     outside_allocator = max(0, total - free - reserved)
@@ -137,6 +167,8 @@ def check_memory_budget(device, limit_gib):
         "gpu_peak_allocated_gib": allocated,
         "gpu_peak_reserved_gib": max_reserved,
         "gpu_estimated_peak_device_gib": estimated_device_used,
+        "gpu_device_budget_gib": limit_gib,
+        "gpu_allocator_budget_gib": allocator_gib,
     }
 
 

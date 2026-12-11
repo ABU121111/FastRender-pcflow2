@@ -14,6 +14,7 @@ from uuid import uuid4
 import torch
 import torch.distributed as dist
 from accelerate import Accelerator
+from accelerate.data_loader import skip_first_batches
 from accelerate.utils import InitProcessGroupKwargs, set_seed
 from diffsynth.utils.data import save_video
 from torch.distributed.device_mesh import init_device_mesh
@@ -141,11 +142,18 @@ def validate_checkpoint(model, optimizer, cfg, cases, checkpoint):
         print(f"Validation estimated peak {memory['gpu_estimated_peak_device_gib']:.2f} GiB", flush=True)
 
 
-def run_steps(cfg, accelerator, out, logger, probe_steps):
-    if accelerator.num_processes != 8:
+def validate_large_batch(cfg, world_size):
+    if world_size != 8:
         raise ValueError("This configuration requires eight ranks on one node")
-    if (cfg["micro_batch_size"], cfg["gradient_accumulation_steps"], cfg["global_batch_size"]) != (4, 1, 32):
-        raise ValueError("Expected micro-batch 4, accumulation 1 and global batch 32")
+    micro = cfg['micro_batch_size']
+    if type(micro) is not int or micro < 1 or cfg['gradient_accumulation_steps'] != 1:
+        raise ValueError('Expected a positive per-device batch and one accumulation step')
+    if cfg['global_batch_size'] != micro * world_size:
+        raise ValueError('Configured global batch must equal per-device batch times eight GPUs')
+
+
+def run_steps(cfg, accelerator, out, logger, probe_steps):
+    validate_large_batch(cfg, accelerator.num_processes)
     device = accelerator.device
     configure_memory_budget(device, cfg["memory_limit_gib"])
     set_seed(cfg["seed"], device_specific=True)
@@ -182,7 +190,7 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
             (out / "training_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         print(
             f"{cfg['stage']} · {len(data)} samples · {sum(p.numel() for p in parameters):,} trainable DiT parameters "
-            f"· {cfg['learning_rate']:.2g} LR · 8 GPUs × 4 samples · {cfg['memory_limit_gib']} GiB target "
+            f"· {cfg['learning_rate']:.2g} LR · 8 GPUs × {cfg['micro_batch_size']} samples · {cfg['memory_limit_gib']} GiB target "
             f"· loss forward batch {cfg.get('loss_micro_batch_size', cfg['micro_batch_size'])}",
             flush=True,
         )
@@ -208,10 +216,13 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
         return
     for epoch in range(cfg["epochs"]):
         loader.set_epoch(epoch)
-        for pairs in loader:
-            if completed_batches:
-                completed_batches -= 1
-                continue
+        batches = loader
+        if completed_batches:
+            skipped_batches = min(completed_batches, len(loader))
+            completed_batches -= skipped_batches
+            # Advance the batch sampler without reading or decoding old videos.
+            batches = skip_first_batches(loader, num_batches=skipped_batches)
+        for pairs in batches:
             if recovered is not None:
                 restore_training_rng(recovered, model, device)
                 recovered = None
@@ -255,7 +266,8 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
                 )
                 print(f"step={step} loss={metrics['bridge_loss']:.6f} "
                       f"estimated_peak={memory['gpu_estimated_peak_device_gib']:.2f} GiB{components}", flush=True)
-            if not probe_steps and (step % cfg["save_every"] == 0 or step == limit):
+            if not probe_steps and (step % cfg["save_every"] == 0 or step == limit
+                                    or (step == 1 and cfg.get('save_first_step', False))):
                 state = capture_training_state(
                     optimizer, model, device, cfg, step=step, world_size=accelerator.num_processes,
                 )
