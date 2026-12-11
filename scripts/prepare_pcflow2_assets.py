@@ -1,6 +1,7 @@
 """Prepare the pinned Magpie assets and preserve existing validation files."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import file_digest
 import json
 import os
 from pathlib import Path
@@ -15,8 +16,10 @@ CONFIG = ROOT / "configs/train_magpie_large_pcflow_b32.json"
 DATASET = "Enderfga/SolarRenderer-Data"
 REVISION = "607df0191a6b928694a4abb226e262a279105f3b"
 MODEL = "Wan-AI/Wan2.2-TI2V-5B"
+TOKENIZER = "google/umt5-xxl/tokenizer.json"
+TOKENIZER_SHA256 = "6e197b4d3dbd71da14b4eb255f4fa91c9c1f2068b20a2de2472967ca3d22602b"
 MODEL_FILES = (
-    "Wan2.2_VAE.pth", "models_t5_umt5-xxl-enc-bf16.pth", "google/umt5-xxl/tokenizer.json",
+    "Wan2.2_VAE.pth", "models_t5_umt5-xxl-enc-bf16.pth", TOKENIZER,
     "google/umt5-xxl/tokenizer_config.json", "google/umt5-xxl/special_tokens_map.json",
     "google/umt5-xxl/spiece.model",
 )
@@ -29,22 +32,79 @@ def require(path):
     return path
 
 
-def check_model(model_dir):
+def indexed_model_files(model_dir):
     index = json.loads(require(model_dir / WEIGHT_INDEX).read_text(encoding="utf-8"))
-    for name in (*MODEL_FILES, *set(index["weight_map"].values())):
+    return (*MODEL_FILES, *sorted(set(index["weight_map"].values())))
+
+
+def check_model(model_dir):
+    for name in indexed_model_files(model_dir):
         require(model_dir / name)
 
 
-def prepare_model(model_dir):
-    from modelscope import snapshot_download
-
+def pending_model_files(model_dir):
     try:
-        check_model(model_dir)
+        names = indexed_model_files(model_dir)
     except FileNotFoundError:
-        snapshot_download(MODEL, revision=os.environ.get("WAN_MODEL_REVISION", "master"),
-                          local_dir=str(model_dir), max_workers=4,
-                          allow_patterns=[WEIGHT_INDEX, "diffusion_pytorch_model-*.safetensors", *MODEL_FILES])
+        names = (WEIGHT_INDEX, "diffusion_pytorch_model-*.safetensors", *MODEL_FILES)
+    missing = []
+    for name in names:
+        try:
+            require(model_dir / name)
+        except FileNotFoundError:
+            missing.append(name)
+    return missing
+
+
+def download_tokenizer_from_mirror(model_dir):
+    from huggingface_hub import hf_hub_download
+
+    tokenizer = Path(hf_hub_download(
+        MODEL, TOKENIZER, revision="main",
+        endpoint=os.environ.get("HF_ENDPOINT", "https://hf-mirror.com"),
+        etag_timeout=30,
+    ))
+    with tokenizer.open("rb") as source:
+        if file_digest(source, "sha256").hexdigest() != TOKENIZER_SHA256:
+            raise ValueError(f"Unexpected checksum for {tokenizer}")
+    destination = model_dir / TOKENIZER
+    # Replace only after verification, including when a previous attempt left an empty file.
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
+        staged = Path(stream.name)
+    try:
+        shutil.copyfile(tokenizer, staged)
+        staged.replace(destination)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def prepare_model(model_dir):
+    remaining = pending_model_files(model_dir)
+    if not remaining:
+        return
+
+    from modelscope import snapshot_download
+    from modelscope_hub.errors import FileDownloadError
+
+    revision = os.environ.get("WAN_MODEL_REVISION", "master")
+    for attempt in range(2):
+        try:
+            snapshot_download(MODEL, revision=revision, local_dir=str(model_dir),
+                              max_workers=4, allow_patterns=remaining)
+        except FileDownloadError:
+            remaining = pending_model_files(model_dir)
+            if not remaining:
+                return
+            if attempt == 0:
+                print("ModelScope download failed. Retrying pending Wan files.", flush=True)
+                continue
+            if revision != "master" or remaining != [TOKENIZER]:
+                raise
+            print("ModelScope tokenizer download failed. Trying the Hugging Face mirror.", flush=True)
+            download_tokenizer_from_mirror(model_dir)
         check_model(model_dir)
+        return
 
 
 def check_shard(path):
